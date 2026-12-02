@@ -21,6 +21,6 @@
     "@kazi-ai/agentos-core": "workspace:*"
   },
   "optionalDependencies": {
-    "@opentelemetry/api": "^1.9.0"
+    "@opentelemetry/api": "^1.10.0"
   }
 }
