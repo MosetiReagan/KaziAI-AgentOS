@@ -174,6 +174,12 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     // unrelated startup failures remain untouched and actionable.
     if (result.code !== 0 && /already in use|name .*conflict|conflict/i.test(result.stderr)) {
       const name = startArgs[startArgs.indexOf('--name') + 1];
+      if (!name) {
+        throw new EnvironmentError('Docker environment name is missing from the start command', {
+          code: 'environment.docker_start_failed',
+          retryable: true,
+        });
+      }
       const removed = await this.runner.run(['rm', '-f', name], { timeoutMs: 30_000 });
       if (removed.code !== 0 || removed.timedOut) {
         throw new EnvironmentError(`Failed to clear stale docker environment: ${removed.stderr.trim()}`, {
