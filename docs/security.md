@@ -64,6 +64,26 @@ configuration snapshot and in the policy decision that allowed it.
 - secrets resolved by the runtime do not appear in events, journal entries,
   failures, tool results or logs
 
+## Workspace snapshots
+
+Snapshot restore rejects traversal, symbolic links in file and directory paths,
+and corrupt content-addressed blobs. Existing hard-linked targets are replaced
+without overwriting their shared inode. Docker capture and restore pause every
+process in the managed container, fail closed if pausing fails, and resume the
+container afterwards. The runtime routes Docker checkpoints through that
+lifecycle rather than accessing a live mounted workspace directly.
+
+Docker blob storage must be outside the agent's mounted workspace. A stable
+container name prevents two managed containers from owning the same workspace;
+a container left behind after a runtime crash must be stopped before a new
+runtime can claim that workspace. Legacy Docker snapshots without recorded run
+ownership fail closed on restore.
+
+The portable snapshot helpers cannot protect against a separate host process or
+operator-created container concurrently renaming workspace directories. Operators
+must not share workspace write access with unrelated processes during snapshots.
+The local environment remains trusted host execution, not an isolation boundary.
+
 ## Secrets
 
 ```typescript

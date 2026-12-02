@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, type Harness } from './harness.js';
@@ -74,8 +74,11 @@ describe('checkpoints', () => {
     const first = await harness.runtime.createRun(harness.runInput({ agentId: 'a' }));
     await harness.runtime.start(first.id);
     const other = await harness.runtime.createRun(harness.runInput({ agentId: 'b' }));
-    const checkpoints = await harness.runtime.checkpoints.list(first.id);
-    await expect(harness.runtime.restore(other.id, checkpoints[0]!.id)).rejects.toThrow(/belongs to run/);
+    const checkpoint = await harness.runtime.checkpoint(first.id);
+    const protectedPath = join(first.workspaceDir, 'must-not-be-restored.txt');
+    writeFileSync(protectedPath, 'changed after checkpoint');
+    await expect(harness.runtime.restore(other.id, checkpoint.id)).rejects.toThrow(/belongs to run/);
+    expect(readFileSync(protectedPath, 'utf8')).toBe('changed after checkpoint');
   });
 });
 

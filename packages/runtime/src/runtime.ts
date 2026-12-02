@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   ConfigurationError,
   NotFoundError,
@@ -222,10 +222,25 @@ export class AgentOSRuntime implements AgentRuntime {
         logger: this.logger,
         ...(options.checkpointPolicy ? { policy: options.checkpointPolicy } : {}),
         captureEnvironment: async ({ run }) => {
+          if (this.environmentProvider?.kind === 'docker') {
+            const environment = await this.environmentFor(run);
+            const snapshot = await environment.snapshot();
+            return { ...snapshot, handle: { ...(snapshot.handle ?? {}), runId: run.id } };
+          }
           const dir = join(this.storeRoot(), 'snapshots', run.id);
           return captureWorkspace({ workspaceDir: run.workspaceDir, storeDir: dir, kind: 'workspace' });
         },
         restoreEnvironment: async (snapshot) => {
+          if (snapshot.kind === 'docker' || this.environmentProvider?.kind === 'docker') {
+            const runId = snapshot.handle?.['runId'];
+            if (typeof runId !== 'string') throw new ValidationError('Legacy Docker snapshots without run ownership cannot be restored safely');
+            const run = await this.getRun(runId);
+            if (resolve(run.workspaceDir) !== resolve(snapshot.workspaceDir)) throw new ValidationError('Snapshot workspace does not match its run');
+            const environment = await this.environmentFor(run);
+            if (environment.kind !== 'docker') throw new ValidationError('Docker snapshots require a Docker environment');
+            await environment.restore(snapshot);
+            return;
+          }
           restoreWorkspace(snapshot, { removeExtra: false });
         },
       });
@@ -730,10 +745,14 @@ export class AgentOSRuntime implements AgentRuntime {
         status: run.status,
       });
     }
-    const { checkpoint, state } = await this.checkpoints.restore(checkpointId);
+    // Validate checkpoint ownership before restoring its environment. A
+    // checkpoint ID is globally addressable, so restoring first would let a
+    // caller mutate another run's workspace before this check rejected it.
+    const checkpoint = await this.checkpoints.get(checkpointId);
     if (checkpoint.runId !== runId) {
       throw new ValidationError(`Checkpoint ${checkpointId} belongs to run ${checkpoint.runId}`, { runId, checkpointId });
     }
+    const { state } = await this.checkpoints.restore(checkpointId);
     await this.store.states.save(state, await this.currentStateVersion(runId));
     await this.events.emit({
       type: 'checkpoint.created',
@@ -1040,7 +1059,7 @@ export class AgentOSRuntime implements AgentRuntime {
       organizationId: run.organizationId,
       workspaceDir: run.workspaceDir,
     });
-    await environment.create();
+    // EnvironmentProvider.create returns an already-created environment.
     this.environments.set(run.id, environment);
     return environment;
   }

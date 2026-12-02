@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   EnvironmentError,
   type EnvironmentProvider,
@@ -115,7 +116,15 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
 
   constructor(private readonly options: DockerEnvironmentOptions) {
     this.runner = options.runner ?? new DockerRunnerImpl(options.dockerBin);
-    this.snapshotStoreDir = options.snapshotStoreDir ?? join(options.workspaceDir, '.kazi-snapshots');
+    const workspace = resolve(options.workspaceDir);
+    const workspaceId = createHash('sha256').update(workspace).digest('hex').slice(0, 24);
+    this.snapshotStoreDir = resolve(options.snapshotStoreDir ?? join(dirname(workspace), '.kazi-snapshots', workspaceId));
+    const storeRelative = relative(workspace, this.snapshotStoreDir);
+    if (!storeRelative || (!isAbsolute(storeRelative) && storeRelative !== '..' && !storeRelative.startsWith(`..${sep}`))) {
+      throw new EnvironmentError('Docker snapshot storage must be outside the mounted workspace', {
+        code: 'environment.unsafe_snapshot_store',
+      });
+    }
   }
 
   private baseArgs(): string[] {
@@ -123,6 +132,9 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
       'run',
       '-d',
       '--rm',
+      // One managed container per workspace, including across runtime restarts.
+      '--name',
+      `kazi-agentos-${createHash('sha256').update(resolve(this.options.workspaceDir)).digest('hex').slice(0, 24)}`,
       '--workdir',
       CONTAINER_WORKDIR,
       '-v',
@@ -146,15 +158,31 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
   }
 
   async create(): Promise<void> {
+    if (this.containerId) return;
     mkdirSync(this.options.workspaceDir, { recursive: true });
     mkdirSync(this.snapshotStoreDir, { recursive: true });
-    const result = await this.runner.run([
+    const startArgs = [
       ...this.baseArgs(),
       this.options.image,
       'sh',
       '-lc',
       'while true; do sleep 3600; done',
-    ]);
+    ];
+    let result = await this.runner.run(startArgs);
+    // A process crash can leave the deterministic container name allocated.
+    // Only remove it after Docker reports the name conflict, then retry once;
+    // unrelated startup failures remain untouched and actionable.
+    if (result.code !== 0 && /already in use|name .*conflict|conflict/i.test(result.stderr)) {
+      const name = startArgs[startArgs.indexOf('--name') + 1];
+      const removed = await this.runner.run(['rm', '-f', name], { timeoutMs: 30_000 });
+      if (removed.code !== 0 || removed.timedOut) {
+        throw new EnvironmentError(`Failed to clear stale docker environment: ${removed.stderr.trim()}`, {
+          code: 'environment.docker_stale_cleanup_failed',
+          retryable: true,
+        });
+      }
+      result = await this.runner.run(startArgs);
+    }
     if (result.code !== 0) {
       throw new EnvironmentError(`Failed to start docker environment: ${result.stderr.trim()}`, {
         code: 'environment.docker_start_failed',
@@ -217,22 +245,62 @@ export class DockerExecutionEnvironment implements ExecutionEnvironment {
     };
   }
 
+  private async withPausedWorkspace<T>(operation: () => T): Promise<T> {
+    if (!this.containerId) throw new EnvironmentError('Docker environment has not been created', { code: 'environment.not_created' });
+    const paused = await this.runner.run(['pause', this.containerId], { timeoutMs: 30_000 });
+    if (paused.code !== 0 || paused.timedOut) {
+      throw new EnvironmentError('Cannot access a Docker workspace unless every container process is paused', {
+        code: 'environment.pause_failed',
+      });
+    }
+    let value: T | undefined;
+    let failure: unknown;
+    let failed = false;
+    try {
+      value = operation();
+    } catch (error) {
+      failure = error;
+      failed = true;
+    }
+    try {
+      const resumed = await this.runner.run(['unpause', this.containerId], { timeoutMs: 30_000 });
+      if (resumed.code !== 0 || resumed.timedOut) {
+        throw new EnvironmentError('Docker workspace operation finished but the container could not be unpaused', {
+          code: 'environment.unpause_failed',
+        });
+      }
+    } catch (error) {
+      if (failed) throw new AggregateError([failure, error], 'Snapshot operation and container resume both failed', { cause: error });
+      throw error;
+    }
+    if (failed) throw failure;
+    return value as T;
+  }
+
   async snapshot(): Promise<EnvironmentSnapshot> {
     const { captureWorkspace } = await import('./snapshot.js');
-    const snapshot = captureWorkspace({
-      workspaceDir: this.options.workspaceDir,
-      storeDir: this.snapshotStoreDir,
-      kind: 'docker',
+    return this.withPausedWorkspace(() => {
+      const snapshot = captureWorkspace({
+        workspaceDir: this.options.workspaceDir,
+        storeDir: this.snapshotStoreDir,
+        kind: 'docker',
+      });
+      return {
+        ...snapshot,
+        handle: { ...(snapshot.handle ?? {}), containerId: this.containerId ?? null, image: this.options.image },
+      };
     });
-    return {
-      ...snapshot,
-      handle: { ...(snapshot.handle ?? {}), containerId: this.containerId ?? null, image: this.options.image },
-    };
   }
 
   async restore(snapshot: EnvironmentSnapshot): Promise<void> {
+    if (resolve(snapshot.workspaceDir) !== resolve(this.options.workspaceDir) ||
+        typeof snapshot.handle?.['storeDir'] !== 'string' || resolve(snapshot.handle['storeDir']) !== this.snapshotStoreDir) {
+      throw new EnvironmentError('Snapshot does not belong to this Docker workspace and store', {
+        code: 'environment.snapshot_mismatch',
+      });
+    }
     const { restoreWorkspace } = await import('./snapshot.js');
-    restoreWorkspace(snapshot, { removeExtra: false });
+    await this.withPausedWorkspace(() => { restoreWorkspace(snapshot, { removeExtra: false }); });
   }
 
   async destroy(): Promise<void> {
