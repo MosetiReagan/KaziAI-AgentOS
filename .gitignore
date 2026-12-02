@@ -47,3 +47,7 @@ artifacts/
 .agentos/
 *.tsbuildinfo
 .tmp/
+
+# Next.js landing build output
+apps/landing/.next/
+apps/landing/next-env.d.ts
